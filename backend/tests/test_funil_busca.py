@@ -105,7 +105,7 @@ class TestContadoresDoFunil:
         # sem rede: toda candidata vira "sem site"
         monkeypatch.setattr(
             processar, "_verificar_candidata",
-            lambda indice, linha: (indice, linha, {
+            lambda indice, linha, buscar_instagram_sempre=False: (indice, linha, {
                 "site_url": None, "situacao": "sem_site", "problemas": [],
                 "checklist": None, "instagram_url": None,
             }),
@@ -155,3 +155,32 @@ class TestContadoresDoFunil:
         mensagem = jobs.montar_mensagem_conclusao(contagens)
         assert "1 lead(s) novo(s)" in mensagem
         assert "1 com nota baixa" in mensagem
+
+    def test_manter_todos_nao_descarta_nota_baixa_nem_sem_avaliacao(self, ambiente):
+        caminho = self._csv(ambiente, [
+            self._linha("a"),
+            self._linha("b", nota="3.2"),           # nota baixa: entra
+            self._linha("c", nota=""),              # sem avaliação: entra
+            self._linha("d", fone=""),              # sem telefone: continua de fora
+        ])
+        contagens = processar.processar(caminho, caminho_queries=None, manter_todos=True)
+        assert contagens["novos"] == 3
+        assert contagens["descartados_nota_baixa"] == 0
+        assert contagens["descartados_sem_telefone"] == 1
+
+
+class TestMensagemComSiteOk:
+    def test_site_ok_aparece_no_resumo_quando_manter_todos(self):
+        mensagem = jobs.montar_mensagem_conclusao({
+            "total_no_csv": 6,
+            "novos": 6,
+            "novos_sem_site": 2,
+            "novos_site_ruim": 1,
+            "novos_site_ok": 3,
+            "descartados_por_site_ok": 0,
+            "descartados_nota_baixa": 0,
+            "descartados_sem_telefone": 0,
+            "erros_de_linha": 0,
+        })
+        assert "6 lead(s) novo(s)" in mensagem
+        assert "3 com site ok" in mensagem

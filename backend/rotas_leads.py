@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import logging
+import re
 from datetime import date, datetime, timedelta
 
 from flask import Blueprint, Response, jsonify, request
@@ -328,6 +329,100 @@ def atualizar_status_em_lote():
         conexao.close()
 
     return jsonify({"ok": True, "atualizados": atualizados})
+
+
+# Lote para a lista "Quem pode escrever" do WhatsApp do OpenBot. O formato é o
+# que output/openbot/cadastrar-contatos.py lê: final de 4 dígitos do número
+# vinculado + contatos com nome e telefone internacional (+55...), sem repetição.
+TELEFONE_INTERNACIONAL = re.compile(r"\+[1-9]\d{7,14}")
+STATUS_FORA_DO_LOTE = {"recusou": "recusou contato", "ignorado": "lead ignorado"}
+MAX_CARACTERES_CAMPANHA = 60
+
+
+def _telefone_do_lead(lead):
+    """+55DDDNUMERO a partir do link wa.me (já normalizado na captura, com o 9 do
+    celular), caindo no telefone cru quando o lead não tem link."""
+    digitos = re.sub(r"\D", "", lead["whatsapp_link"] or "")
+    if not digitos:
+        link = processar.telefone_para_whatsapp(lead["telefone"])
+        digitos = re.sub(r"\D", "", link or "")
+    telefone = f"+{digitos}" if digitos else ""
+    return telefone if TELEFONE_INTERNACIONAL.fullmatch(telefone) else None
+
+
+@bp.route("/api/leads/lote-openbot", methods=["POST"])
+def gerar_lote_openbot():
+    """Monta o JSON de contatos pro OpenBot com os leads selecionados. Leads sem
+    telefone válido, repetidos, recusados ou ignorados ficam de fora e voltam em
+    `ignorados` com o motivo, pra tela avisar."""
+    corpo = request.json or {}
+    place_ids, erro = validar_ids_bulk(corpo.get("place_ids"), "place_id")
+    if erro:
+        return erro
+
+    final = str(corpo.get("final_do_numero") or "").strip()
+    if not re.fullmatch(r"\d{4}", final):
+        return jsonify({"erro": "informe os 4 últimos dígitos do número do WhatsApp do OpenBot"}), 400
+
+    campanha = str(corpo.get("campanha") or "").strip()
+    if len(campanha) > MAX_CARACTERES_CAMPANHA:
+        return jsonify({"erro": f"a campanha passa de {MAX_CARACTERES_CAMPANHA} caracteres"}), 400
+
+    conexao = db.conectar()
+    try:
+        marcadores = ",".join("?" for _ in place_ids)
+        linhas = conexao.execute(
+            f"SELECT * FROM leads WHERE place_id IN ({marcadores})", place_ids
+        ).fetchall()
+    finally:
+        conexao.close()
+    leads_por_id = {lead["place_id"]: lead for lead in linhas}
+
+    contatos = []
+    ignorados = []
+    telefones_no_lote = set()
+    for place_id in dict.fromkeys(place_ids):  # mantém a ordem da seleção, sem repetir id
+        lead = leads_por_id.get(place_id)
+        if lead is None:
+            ignorados.append({"place_id": place_id, "nome": None, "motivo": "lead não encontrado"})
+            continue
+        if lead["status"] in STATUS_FORA_DO_LOTE:
+            ignorados.append({"place_id": place_id, "nome": lead["nome"], "motivo": STATUS_FORA_DO_LOTE[lead["status"]]})
+            continue
+        telefone = _telefone_do_lead(lead)
+        if not telefone:
+            ignorados.append({"place_id": place_id, "nome": lead["nome"], "motivo": "sem telefone válido"})
+            continue
+        if telefone in telefones_no_lote:
+            ignorados.append({"place_id": place_id, "nome": lead["nome"], "motivo": "telefone repetido no lote"})
+            continue
+        telefones_no_lote.add(telefone)
+        contatos.append({
+            "nome": (lead["nome"] or "").strip() or telefone,
+            "telefone": telefone,
+            "place_id": place_id,
+            "cidade": lead["cidade"] or "",
+            "categoria": lead["categoria"] or "",
+            "nicho": lead["nicho"] or "",
+            "status": lead["status"],
+            "site": lead["site_url"] or "",
+            "instagram": lead["instagram_url"] or "",
+        })
+
+    if not contatos:
+        return jsonify({
+            "erro": "nenhum lead selecionado pode entrar no lote (sem telefone válido, recusou ou ignorado)",
+            "ignorados": ignorados,
+        }), 400
+
+    lote = {
+        "final_do_numero_vinculado": final,
+        "gerado_em": datetime.now().isoformat(timespec="seconds"),
+        "contatos": contatos,
+    }
+    if campanha:
+        lote["campanha"] = campanha
+    return jsonify({"lote": lote, "ignorados": ignorados})
 
 
 @bp.route("/api/leads/bulk-ignorar", methods=["POST"])
@@ -891,9 +986,12 @@ def disparar_busca():
     """Dispara a busca no Maps em um de dois modos:
     - texto (legado): {"queries": "nicho em cidade\\n..."}
     - mapa: {"nichos": [...], "areas": [{lat, lng, raio_m, rotulo}, ...]} -
-      o scraper roda uma vez por área, geolocalizado no pino com o raio escolhido."""
+      o scraper roda uma vez por área, geolocalizado no pino com o raio escolhido.
+    Nos dois modos, {"manter_todos": true} desliga os filtros de venda de site
+    (nota mínima e descarte de quem já tem site bom)."""
     corpo = request.json or {}
     modo_mapa = "areas" in corpo or "nichos" in corpo
+    manter_todos = corpo.get("manter_todos") is True
 
     if modo_mapa:
         resultado, erro = _validar_busca_por_mapa(corpo)
@@ -913,7 +1011,7 @@ def disparar_busca():
         # queries.txt é escrito a cada busca - vai pra área de dados (gravável)
         caminho_queries = paths.caminho_dados("queries.txt", criar_pai=True)
         caminho_queries.write_text(queries_texto + "\n", encoding="utf-8")
-        jobs.iniciar_thread_busca(areas)
+        jobs.iniciar_thread_busca(areas, manter_todos=manter_todos)
     except Exception:
         jobs.liberar_busca()  # senão a flag ficaria presa em True pra sempre
         raise

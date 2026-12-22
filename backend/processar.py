@@ -26,6 +26,8 @@ from paths import DIR_DADOS
 logger = logging.getLogger(__name__)
 
 NOTA_MINIMA = 4.0
+# situação devolvida pela análise do site -> valor gravado em leads.site_status
+SITE_STATUS_POR_SITUACAO = {"sem_site": "sem_site", "ruim": "site_ruim", "ok": "site_ok"}
 # tudo que este módulo escreve (saídas, banco, queries.txt da última busca) fica
 # na área de dados - na fonte é a pasta do projeto, empacotado é %APPDATA%\ProspectOS
 PASTA_SAIDAS = DIR_DADOS / "saidas"
@@ -831,11 +833,13 @@ def numero_seguro(valor_bruto, conversor, padrao=0):
             return padrao
 
 
-def _verificar_candidata(indice, linha):
+def _verificar_candidata(indice, linha, buscar_instagram_sempre=False):
     """Roda numa thread do pool: só a parte de rede, sem tocar no banco.
     1. descobre o site (campo do Maps, ou busca web se o Maps não tiver);
     2. se houver site, avalia a qualidade dele (ok = descarta; ruim = lead de redesign);
-    3. se for lead (sem site ou site ruim), tenta achar o Instagram do negócio."""
+    3. se for lead (sem site ou site ruim), tenta achar o Instagram do negócio.
+    `buscar_instagram_sempre` (modo "manter todos") procura o Instagram até de
+    quem tem site bom, porque nesse modo o negócio também entra no CRM."""
     nome_empresa = linha.get("title") or ""
     endereco = linha.get("address") or ""
 
@@ -846,7 +850,8 @@ def _verificar_candidata(indice, linha):
     else:
         situacao, problemas, checklist = "sem_site", [], None
 
-    instagram_url = buscar_instagram_da_empresa(nome_empresa, endereco) if situacao != "ok" else None
+    procurar_instagram = situacao != "ok" or buscar_instagram_sempre
+    instagram_url = buscar_instagram_da_empresa(nome_empresa, endereco) if procurar_instagram else None
 
     return indice, linha, {
         "site_url": site_url or None,
@@ -858,11 +863,14 @@ def _verificar_candidata(indice, linha):
 
 
 def processar(caminho_csv_bruto, caminho_queries=CAMINHO_QUERIES_PADRAO, callback_progresso=None,
-              cidade_padrao=None, sufixo_saida=""):
+              cidade_padrao=None, sufixo_saida="", manter_todos=False):
     """Processa o CSV bruto do scraper. `cidade_padrao` preenche a cidade quando a
     query não tem " em <cidade>" (busca por mapa: a query é só o nicho, e a cidade
     vem do pino). `sufixo_saida` diferencia o CSV de novos quando várias áreas são
-    processadas na mesma rodada (senão uma sobrescreveria a outra)."""
+    processadas na mesma rodada (senão uma sobrescreveria a outra).
+    `manter_todos` desliga os filtros pensados pra venda de site (nota mínima e
+    descarte de quem já tem site bom): serve pra prospectar outro produto, em que
+    ter site não importa. Quem não tem telefone continua de fora (sem WhatsApp)."""
     caminho_csv_bruto = Path(caminho_csv_bruto)
     PASTA_SAIDAS.mkdir(exist_ok=True)
 
@@ -873,6 +881,7 @@ def processar(caminho_csv_bruto, caminho_queries=CAMINHO_QUERIES_PADRAO, callbac
     descartados_por_site_ok = 0
     novos_sem_site = 0
     novos_site_ruim = 0
+    novos_site_ok = 0  # só acontece no modo manter_todos
     erros_de_linha = 0
     total_no_csv = 0
     # contadores do funil: cada motivo de descarte é contado pra mensagem final
@@ -886,7 +895,7 @@ def processar(caminho_csv_bruto, caminho_queries=CAMINHO_QUERIES_PADRAO, callbac
     with open(caminho_csv_bruto, encoding="utf-8") as arquivo:
         for linha in csv.DictReader(arquivo):
             total_no_csv += 1
-            if not linha_qualifica(linha):
+            if not manter_todos and not linha_qualifica(linha):
                 descartados_nota_baixa += 1  # nota < mínima ou sem avaliação
                 continue
             link_whatsapp = telefone_para_whatsapp(linha.get("phone"))
@@ -903,7 +912,7 @@ def processar(caminho_csv_bruto, caminho_queries=CAMINHO_QUERIES_PADRAO, callbac
     resultados_verificacao = {}
     with ThreadPoolExecutor(max_workers=VERIFICACOES_PARALELAS) as executor:
         futuros = [
-            executor.submit(_verificar_candidata, indice, linha)
+            executor.submit(_verificar_candidata, indice, linha, manter_todos)
             for indice, (linha, _) in enumerate(candidatas)
         ]
         for futuro in as_completed(futuros):
@@ -928,11 +937,11 @@ def processar(caminho_csv_bruto, caminho_queries=CAMINHO_QUERIES_PADRAO, callbac
                     "site_url": None, "situacao": "sem_site", "problemas": [],
                     "checklist": None, "instagram_url": None,
                 }
-                if verificacao["situacao"] == "ok":
+                if verificacao["situacao"] == "ok" and not manter_todos:
                     descartados_por_site_ok += 1
                     continue  # site decente: não é lead pra venda de site
 
-                site_status = "sem_site" if verificacao["situacao"] == "sem_site" else "site_ruim"
+                site_status = SITE_STATUS_POR_SITUACAO[verificacao["situacao"]]
                 site_problemas = "; ".join(verificacao["problemas"]) or None
                 site_checklist = (
                     json.dumps(verificacao.get("checklist"), ensure_ascii=False)
@@ -1003,8 +1012,13 @@ def processar(caminho_csv_bruto, caminho_queries=CAMINHO_QUERIES_PADRAO, callbac
                 if not ja_existia:  # só é "novo" se realmente não existia antes
                     if site_status == "sem_site":
                         novos_sem_site += 1
+                        situacao_site = "sem site"
+                    elif site_status == "site_ok":
+                        novos_site_ok += 1
+                        situacao_site = "site ok"
                     else:
                         novos_site_ruim += 1
+                        situacao_site = f"site ruim ({site_problemas})"
                     novos.append(
                         {
                             "nome": linha.get("title"),
@@ -1013,7 +1027,7 @@ def processar(caminho_csv_bruto, caminho_queries=CAMINHO_QUERIES_PADRAO, callbac
                             "nota": nota,
                             "num_avaliacoes": num_avaliacoes,
                             "whatsapp": link_whatsapp,
-                            "situacao_site": "sem site" if site_status == "sem_site" else f"site ruim ({site_problemas})",
+                            "situacao_site": situacao_site,
                             "instagram": verificacao["instagram_url"] or "",
                         }
                     )
@@ -1038,7 +1052,10 @@ def processar(caminho_csv_bruto, caminho_queries=CAMINHO_QUERIES_PADRAO, callbac
         escritor.writeheader()
         escritor.writerows(novos)
 
-    print(f"Leads novos encontrados nesta rodada: {len(novos)} ({novos_sem_site} sem site, {novos_site_ruim} com site ruim)")
+    resumo_novos = f"{novos_sem_site} sem site, {novos_site_ruim} com site ruim"
+    if novos_site_ok:
+        resumo_novos += f", {novos_site_ok} com site ok"
+    print(f"Leads novos encontrados nesta rodada: {len(novos)} ({resumo_novos})")
     if descartados_por_site_ok:
         print(f"Descartados por já terem um site decente: {descartados_por_site_ok}")
     if erros_de_linha:
@@ -1050,6 +1067,7 @@ def processar(caminho_csv_bruto, caminho_queries=CAMINHO_QUERIES_PADRAO, callbac
         "novos": len(novos),
         "novos_sem_site": novos_sem_site,
         "novos_site_ruim": novos_site_ruim,
+        "novos_site_ok": novos_site_ok,
         "descartados_por_site_ok": descartados_por_site_ok,
         "descartados_nota_baixa": descartados_nota_baixa,
         "descartados_sem_telefone": descartados_sem_telefone,

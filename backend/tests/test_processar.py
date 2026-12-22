@@ -470,7 +470,7 @@ class TestPipelineComSiteRuim:
 
     CABECALHO = "input_id,place_id,title,category,address,review_rating,review_count,phone,website\n"
 
-    def _rodar(self, tmp_path, monkeypatch, linhas_csv, avaliacoes_por_url):
+    def _rodar(self, tmp_path, monkeypatch, linhas_csv, avaliacoes_por_url, **opcoes):
         caminho_csv = tmp_path / "bruto.csv"
         caminho_csv.write_text(self.CABECALHO + linhas_csv, encoding="utf-8")
 
@@ -484,7 +484,7 @@ class TestPipelineComSiteRuim:
             lambda url: (*avaliacoes_por_url[url], {"tem": ["fotos do negócio"], "falta": ["botão de WhatsApp"]}),
         )
 
-        contagens = processar.processar(caminho_csv, caminho_queries=None)
+        contagens = processar.processar(caminho_csv, caminho_queries=None, **opcoes)
 
         import sqlite3
         conexao = sqlite3.connect(tmp_path / "leads.db")
@@ -492,6 +492,28 @@ class TestPipelineComSiteRuim:
         leads = {l["place_id"]: dict(l) for l in conexao.execute("SELECT * FROM leads").fetchall()}
         conexao.close()
         return contagens, leads
+
+    def test_manter_todos_grava_site_ok_com_instagram(self, tmp_path, monkeypatch):
+        linhas = (
+            "i1,p1,Sem Site,cat,end,4.5,10,(41) 98480-1109,\n"
+            "i3,p3,Site Bom,cat,end,5.0,99,(41) 98480-1107,https://bom.com.br\n"
+            "i4,p4,Nota Baixa,cat,end,3.1,4,(41) 98480-1106,\n"
+        )
+        contagens, leads = self._rodar(tmp_path, monkeypatch, linhas, {
+            "https://bom.com.br": ("ok", []),
+        }, manter_todos=True)
+
+        assert contagens["novos"] == 3
+        assert contagens["novos_site_ok"] == 1
+        assert contagens["descartados_por_site_ok"] == 0
+        assert contagens["descartados_nota_baixa"] == 0
+
+        assert set(leads) == {"p1", "p3", "p4"}
+        assert leads["p3"]["site_status"] == "site_ok"
+        assert leads["p3"]["site_url"] == "https://bom.com.br"
+        # no modo manter_todos o Instagram é procurado até pra quem tem site bom
+        assert leads["p3"]["instagram_url"] == "https://www.instagram.com/achado/"
+        assert leads["p4"]["nota"] == 3.1
 
     def test_classifica_sem_site_site_ruim_e_descarta_site_ok(self, tmp_path, monkeypatch):
         linhas = (

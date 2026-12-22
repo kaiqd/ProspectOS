@@ -9,6 +9,7 @@ import {
 } from "@/components/ui/dialog"
 import { Textarea } from "@/components/ui/textarea"
 import { Button } from "@/components/ui/button"
+import { Switch } from "@/components/ui/switch"
 import { cn } from "@/lib/utils"
 import { BuscaProgress } from "@/components/search-modal/BuscaProgress"
 import { BuscaResultado } from "@/components/search-modal/BuscaResultado"
@@ -36,6 +37,7 @@ export function NovaBuscaModal({
   const [queries, setQueries] = useState("")
   const [nichos, setNichos] = useState<string[]>([])
   const [areas, setAreas] = useState<AreaBusca[]>([])
+  const [manterTodos, setManterTodos] = useState(false)
   const {
     dispararBusca,
     dispararBuscaMapa,
@@ -54,11 +56,12 @@ export function NovaBuscaModal({
   const handleConfirmar = () => {
     if (!podeBuscar) return
     if (modo === "texto") {
-      dispararBusca.mutate(queries)
+      dispararBusca.mutate({ queries, manterTodos })
     } else {
       dispararBuscaMapa.mutate({
         nichos,
         areas: areas.map(({ lat, lng, raio_m, rotulo }) => ({ lat, lng, raio_m, rotulo })),
+        manterTodos,
       })
     }
   }
@@ -140,6 +143,22 @@ export function NovaBuscaModal({
             />
           </div>
         )}
+
+        <label className="flex items-start gap-3 rounded-lg border border-border p-3">
+          <Switch
+            checked={manterTodos}
+            onCheckedChange={setManterTodos}
+            disabled={Boolean(rodando)}
+            className="mt-0.5"
+          />
+          <span className="space-y-0.5">
+            <span className="block text-sm font-medium">Manter todos os negócios encontrados</span>
+            <span className="block text-xs text-muted-foreground">
+              Não descarta quem já tem site bom nem quem tem nota baixa ou nenhuma avaliação. Use
+              quando você não está vendendo site.
+            </span>
+          </span>
+        </label>
 
         {statusBusca.data && pollingAtivo && (
           <BuscaProgress estado={statusBusca.data} />

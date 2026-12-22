@@ -19,6 +19,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+import { LoteOpenBotDialog } from "@/components/leads/LoteOpenBotDialog"
 import { useBulkMutations } from "@/hooks/useBulkMutations"
 import { LABEL_STATUS } from "@/lib/constants"
 import { STATUS_VALIDOS, type StatusLead } from "@/types/lead"
@@ -79,6 +80,8 @@ export function BulkActionsBar({
           </SelectContent>
         </Select>
       )}
+
+      {!modoIgnorados && <LoteOpenBotDialog placeIds={placeIdsSelecionados} />}
 
       <AlertDialog>
         <AlertDialogTrigger asChild>

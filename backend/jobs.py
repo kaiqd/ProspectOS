@@ -185,10 +185,13 @@ def liberar_analise_instagram():
     estado_instagram["rodando"] = False
 
 
-def iniciar_thread_busca(areas=None):
+def iniciar_thread_busca(areas=None, manter_todos=False):
     """`areas` (opcional) liga o modo mapa: lista de dicts {lat, lng, raio_m, rotulo} -
-    o scraper roda uma vez por área, com as flags de geolocalização."""
-    threading.Thread(target=_rodar_busca_em_background, args=(areas,), daemon=True).start()
+    o scraper roda uma vez por área, com as flags de geolocalização.
+    `manter_todos` desliga os filtros de venda de site (ver processar.processar)."""
+    threading.Thread(
+        target=_rodar_busca_em_background, args=(areas, manter_todos), daemon=True
+    ).start()
 
 
 def iniciar_thread_analise_instagram(post_id, post_url, nicho_alvo, arquivo_comentarios=None):
@@ -367,7 +370,7 @@ def _executar_scraper(arquivo_bruto, ambiente, flags_extras=()):
 
 
 CHAVES_CONTAGENS_SOMADAS = (
-    "total_no_csv", "novos", "novos_sem_site", "novos_site_ruim",
+    "total_no_csv", "novos", "novos_sem_site", "novos_site_ruim", "novos_site_ok",
     "descartados_por_site_ok", "descartados_nota_baixa",
     "descartados_sem_telefone", "erros_de_linha",
 )
@@ -407,11 +410,14 @@ def montar_mensagem_conclusao(contagens):
 
     if novos == 0:
         return "Busca concluída: nenhum lead novo desta vez." + detalhe_funil
-    return (
-        f"Busca concluída: {novos} lead(s) novo(s) - "
-        f"{contagens['novos_sem_site']} sem site e {contagens['novos_site_ruim']} com site ruim!"
-        + detalhe_funil
-    )
+    if contagens.get("novos_site_ok"):
+        detalhe_novos = (
+            f"{contagens['novos_sem_site']} sem site, {contagens['novos_site_ruim']} com site ruim "
+            f"e {contagens['novos_site_ok']} com site ok!"
+        )
+    else:
+        detalhe_novos = f"{contagens['novos_sem_site']} sem site e {contagens['novos_site_ruim']} com site ruim!"
+    return f"Busca concluída: {novos} lead(s) novo(s) - {detalhe_novos}" + detalhe_funil
 
 
 def _ler_queries_da_busca():
@@ -464,7 +470,7 @@ def _capturar_dados_brutos(arquivo_bruto, ambiente, area=None):
     return _executar_scraper(arquivo_bruto, ambiente, flags_geo)
 
 
-def _buscar_por_areas(areas, ambiente, data):
+def _buscar_por_areas(areas, ambiente, data, manter_todos=False):
     """Modo mapa: roda a fonte uma vez por área (pino + raio), processando cada
     resultado com a cidade/rótulo do pino. Uma área que falha não derruba as
     outras - vira um aviso no resultado final. Retorna as contagens somadas, ou
@@ -497,6 +503,7 @@ def _buscar_por_areas(areas, ambiente, data):
             callback_progresso=_callback_progresso_verificacao,
             cidade_padrao=rotulo,
             sufixo_saida=f"_{data}_area{i}",
+            manter_todos=manter_todos,
         )
         for chave in CHAVES_CONTAGENS_SOMADAS:
             total[chave] += contagens.get(chave, 0)
@@ -512,7 +519,7 @@ def _buscar_por_areas(areas, ambiente, data):
     return total
 
 
-def _rodar_busca_em_background(areas=None):
+def _rodar_busca_em_background(areas=None, manter_todos=False):
     global _job_id_busca
     estado_busca["rodando"] = True
     estado_busca["mensagem"] = "Buscando no Google Maps..."
@@ -555,7 +562,7 @@ def _rodar_busca_em_background(areas=None):
             ambiente["PLAYWRIGHT_NODEJS_PATH"] = node_path
 
         if areas:
-            contagens = _buscar_por_areas(areas, ambiente, data)
+            contagens = _buscar_por_areas(areas, ambiente, data, manter_todos)
             if contagens is None:
                 return  # todas as áreas falharam - mensagem já definida
         else:
@@ -570,7 +577,11 @@ def _rodar_busca_em_background(areas=None):
             estado_busca["mensagem"] = "Filtrando leads e gerando WhatsApp..."
             estado_busca["etapa"] = "verificando_sites"
             estado_busca["empresas_processadas"] = 0
-            contagens = processar.processar(arquivo_bruto, callback_progresso=_callback_progresso_verificacao)
+            contagens = processar.processar(
+                arquivo_bruto,
+                callback_progresso=_callback_progresso_verificacao,
+                manter_todos=manter_todos,
+            )
 
         fonte = db.obter_config("fonte_maps") or "scraper"
         if contagens["total_no_csv"] == 0:

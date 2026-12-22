@@ -307,6 +307,25 @@ class TestDispararBusca:
         resposta = cliente.post("/api/buscar", json={"queries": "a" * 250})
         assert resposta.status_code == 400
 
+    @pytest.mark.parametrize("corpo_extra, esperado", [
+        ({}, False),
+        ({"manter_todos": True}, True),
+        ({"manter_todos": "sim"}, False),  # só o booleano true liga o modo
+    ])
+    def test_repassa_manter_todos(self, cliente, tmp_path, monkeypatch, corpo_extra, esperado):
+        disparos = []
+        monkeypatch.setattr(paths, "DIR_DADOS", tmp_path)
+        monkeypatch.setattr(
+            jobs, "iniciar_thread_busca",
+            lambda areas=None, manter_todos=False: disparos.append(manter_todos),
+        )
+        try:
+            resposta = cliente.post("/api/buscar", json={"queries": "arena de beach tennis em Fortaleza", **corpo_extra})
+            assert resposta.status_code == 200
+            assert disparos == [esperado]
+        finally:
+            jobs.liberar_busca()
+
     def test_busca_ja_rodando_retorna_409(self, cliente):
         jobs.estado_busca["rodando"] = True
         try:
@@ -327,7 +346,10 @@ class TestBuscaPorMapa:
         disparos = []
         # o queries.txt é escrito na área de dados (paths.DIR_DADOS)
         monkeypatch.setattr(paths, "DIR_DADOS", tmp_path)
-        monkeypatch.setattr(jobs, "iniciar_thread_busca", lambda areas=None: disparos.append(areas))
+        monkeypatch.setattr(
+            jobs, "iniciar_thread_busca",
+            lambda areas=None, manter_todos=False: disparos.append(areas),
+        )
         return cliente, tmp_path, disparos
 
     def test_dispara_busca_por_mapa(self, ambiente_busca):
@@ -546,3 +568,97 @@ class TestLimiteBulk:
         ids = [f"lead-{i}" for i in range(500)]  # exatamente o limite
         resposta = cliente.post("/api/leads/bulk-status", json={"place_ids": ids, "status": "contatado"})
         assert resposta.status_code == 200
+
+
+class TestLoteOpenBot:
+    """POST /api/leads/lote-openbot: JSON no formato do cadastrar-contatos.py."""
+
+    def _pedir(self, cliente, place_ids, final="1234", **extra):
+        return cliente.post("/api/leads/lote-openbot", json={
+            "place_ids": place_ids, "final_do_numero": final, **extra,
+        })
+
+    def test_monta_lote_no_formato_do_script(self, cliente):
+        inserir_lead("a1", nome="Arena Sol", query_origem="arena de beach tennis em Fortaleza",
+                     whatsapp_link="https://wa.me/5585999990001", telefone="5585999990001")
+        resposta = self._pedir(cliente, ["a1"], campanha="arenas")
+        assert resposta.status_code == 200
+        lote = resposta.get_json()["lote"]
+        assert lote["final_do_numero_vinculado"] == "1234"
+        assert lote["campanha"] == "arenas"
+        assert lote["contatos"] == [{
+            "nome": "Arena Sol",
+            "telefone": "+5585999990001",
+            "place_id": "a1",
+            "cidade": "Fortaleza",
+            "categoria": "Categoria Teste",
+            "nicho": "arena de beach tennis",
+            "status": "novo",
+            "site": "",
+            "instagram": "",
+        }]
+
+    def test_sem_link_usa_telefone_cru(self, cliente):
+        inserir_lead("a1", whatsapp_link="", telefone="(85) 3222-1111")
+        contatos = self._pedir(cliente, ["a1"]).get_json()["lote"]["contatos"]
+        assert contatos[0]["telefone"] == "+558532221111"
+
+    def test_deixa_de_fora_e_explica_o_motivo(self, cliente):
+        inserir_lead("ok", whatsapp_link="https://wa.me/5585999990001")
+        inserir_lead("repetido", whatsapp_link="https://wa.me/5585999990001")
+        inserir_lead("sem-fone", whatsapp_link="", telefone="")
+        inserir_lead("recusou", status="recusou", whatsapp_link="https://wa.me/5585999990002")
+        inserir_lead("ignorado", status="ignorado", whatsapp_link="https://wa.me/5585999990003")
+
+        resposta = self._pedir(cliente, ["ok", "repetido", "sem-fone", "recusou", "ignorado", "nao-existe"])
+        assert resposta.status_code == 200
+        corpo = resposta.get_json()
+        assert [c["place_id"] for c in corpo["lote"]["contatos"]] == ["ok"]
+        motivos = {item["place_id"]: item["motivo"] for item in corpo["ignorados"]}
+        assert motivos == {
+            "repetido": "telefone repetido no lote",
+            "sem-fone": "sem telefone válido",
+            "recusou": "recusou contato",
+            "ignorado": "lead ignorado",
+            "nao-existe": "lead não encontrado",
+        }
+
+    def test_sem_nenhum_contato_valido_retorna_400(self, cliente):
+        inserir_lead("sem-fone", whatsapp_link="", telefone="")
+        resposta = self._pedir(cliente, ["sem-fone"])
+        assert resposta.status_code == 400
+        assert resposta.get_json()["ignorados"][0]["motivo"] == "sem telefone válido"
+
+    @pytest.mark.parametrize("final", ["", "123", "12345", "abcd", None])
+    def test_final_do_numero_invalido_retorna_400(self, cliente, final):
+        inserir_lead("a1")
+        assert self._pedir(cliente, ["a1"], final=final).status_code == 400
+
+    def test_campanha_longa_demais_retorna_400(self, cliente):
+        inserir_lead("a1")
+        assert self._pedir(cliente, ["a1"], campanha="x" * 61).status_code == 400
+
+    def test_lista_vazia_retorna_400(self, cliente):
+        assert self._pedir(cliente, []).status_code == 400
+
+    def test_lote_passa_na_validacao_do_script(self, cliente, tmp_path):
+        """O JSON gerado precisa ser aceito por ler_lote() do cadastrar-contatos.py."""
+        import importlib.util
+        from pathlib import Path
+
+        script = Path(__file__).resolve().parents[2] / "output" / "openbot" / "cadastrar-contatos.py"
+        if not script.exists():
+            pytest.skip("cadastrar-contatos.py não está nesta cópia do projeto")
+        spec = importlib.util.spec_from_file_location("cadastrar_contatos", script)
+        modulo = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(modulo)
+
+        inserir_lead("a1", whatsapp_link="https://wa.me/5585999990001")
+        inserir_lead("a2", whatsapp_link="https://wa.me/5585999990002")
+        lote = self._pedir(cliente, ["a1", "a2"]).get_json()["lote"]
+        arquivo = tmp_path / "lote.json"
+        arquivo.write_text(json.dumps(lote, ensure_ascii=False), encoding="utf-8")
+
+        final, contatos = modulo.ler_lote(arquivo)
+        assert final == "1234"
+        assert len(contatos) == 2

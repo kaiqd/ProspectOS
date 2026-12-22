@@ -23,13 +23,21 @@ export function useBusca() {
   }
 
   const dispararBusca = useMutation({
-    mutationFn: (queries: string) => buscaService.disparar(queries),
+    mutationFn: ({ queries, manterTodos }: { queries: string; manterTodos: boolean }) =>
+      buscaService.disparar(queries, manterTodos),
     onSuccess: aoDisparar,
   })
 
   const dispararBuscaMapa = useMutation({
-    mutationFn: ({ nichos, areas }: { nichos: string[]; areas: AreaBuscaPayload[] }) =>
-      buscaService.dispararPorMapa(nichos, areas),
+    mutationFn: ({
+      nichos,
+      areas,
+      manterTodos,
+    }: {
+      nichos: string[]
+      areas: AreaBuscaPayload[]
+      manterTodos: boolean
+    }) => buscaService.dispararPorMapa(nichos, areas, manterTodos),
     onSuccess: aoDisparar,
   })
 

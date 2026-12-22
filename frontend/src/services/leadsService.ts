@@ -7,6 +7,7 @@ import type {
   RespostaMarcarFollowup,
   StatusLead,
 } from "@/types/lead"
+import type { RespostaLoteOpenBot } from "@/types/openbot"
 
 const TAMANHO_PAGINA = 30
 
@@ -130,6 +131,13 @@ export const leadsService = {
       site_problemas: string | null
       site_checklist: { tem: string[]; falta: string[] } | null
     }>(`/api/leads/${encodeURIComponent(placeId)}/reanalisar-site`),
+
+  gerarLoteOpenBot: (placeIds: string[], finalDoNumero: string, campanha: string) =>
+    httpClient.post<RespostaLoteOpenBot>("/api/leads/lote-openbot", {
+      place_ids: placeIds,
+      final_do_numero: finalDoNumero,
+      campanha,
+    }),
 }
 
 export const EXPORTAR_CSV_URL = "/api/exportar"

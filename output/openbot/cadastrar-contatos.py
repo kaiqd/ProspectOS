@@ -39,10 +39,13 @@ def ler_lote(arquivo):
     return final, contatos
 
 
-def chamar_orca(acao, *argumentos, window=None, texto=None):
+def chamar_orca(acao, *argumentos, texto=None):
+    # Sem --window-id: com ele o Orca às vezes não casa a janela do Electron
+    # (window_not_found), mesmo com ela na frente. Sem seletor ele usa a janela
+    # principal do OpenBot, e arvore() confere qual janela foi lida.
     comando = [ORCA, "computer", acao, "--app", OPENBOT, "--json"]
-    if window is not None:
-        comando.extend(("--window-id", str(window), "--no-screenshot"))
+    if acao != "list-windows":
+        comando.append("--no-screenshot")
     resposta = subprocess.run(
         [*comando, *argumentos], input=texto, text=True, capture_output=True, timeout=20
     )
@@ -56,8 +59,12 @@ def chamar_orca(acao, *argumentos, window=None, texto=None):
     return corpo["result"]
 
 
-def arvore(window):
-    return chamar_orca("get-app-state", window=window)["snapshot"]["treeText"]
+def arvore():
+    snapshot = chamar_orca("get-app-state")["snapshot"]
+    janela = snapshot.get("window") or {}
+    if janela.get("title") != "OpenBot" or janela.get("isMinimized"):
+        raise RuntimeError("A janela do OpenBot não está visível.")
+    return snapshot["treeText"]
 
 
 def elementos(texto):
@@ -117,65 +124,65 @@ def campo(texto, rotulos, posicao):
     raise RuntimeError(f"Não consegui identificar o campo «{rotulos[0]}» com segurança.")
 
 
-def preencher(window, rotulos, posicao, valor):
-    indice, _ = campo(arvore(window), rotulos, posicao)
-    chamar_orca("set-value", "--element-index", str(indice), "--value-stdin", window=window, texto=valor)
-    _, linha = campo(arvore(window), rotulos, posicao)
+def preencher(rotulos, posicao, valor):
+    indice, _ = campo(arvore(), rotulos, posicao)
+    chamar_orca("set-value", "--element-index", str(indice), "--value-stdin", texto=valor)
+    _, linha = campo(arvore(), rotulos, posicao)
     if valor not in linha:
         raise RuntimeError(f"O valor do campo «{rotulos[0]}» não apareceu na leitura da tela.")
 
 
 def trazer_janela():
-    """Traz o OpenBot pra frente e devolve o id da janela. Com o terminal na
-    frente, o Orca às vezes lista a janela mas não consegue ler a tela dela
-    (window_not_found); trazer pra frente resolve."""
-    chamar_orca("get-app-state", "--restore-window", "--no-screenshot")
-    janelas = chamar_orca("list-windows")["windows"]
-    if len(janelas) != 1 or janelas[0]["id"] is None:
+    """Traz o OpenBot pra frente: com o terminal na frente ele pode sumir pro
+    Orca. list-windows às vezes devolve zero janelas mesmo com ela aberta, então
+    só recusa quando há mais de uma."""
+    chamar_orca("get-app-state", "--restore-window")
+    if len(chamar_orca("list-windows")["windows"]) > 1:
         raise RuntimeError("Deixe uma única janela do OpenBot aberta na lista de contatos do WhatsApp.")
-    return janelas[0]["id"]
 
 
 def cadastrar_com_janela_na_frente(final, contato):
+    trazer_janela()
     try:
-        return cadastrar(trazer_janela(), final, contato)
+        return cadastrar(final, contato)
     except RuntimeError as erro:
-        if "window_not_found" not in str(erro):
+        if not any(sinal in str(erro) for sinal in ("window_not_found", "não está visível")):
             raise
     # Uma nova tentativa é segura: cadastrar() fecha um formulário que tenha
     # ficado aberto e pula o contato se ele já estiver na lista.
     sleep(1)
-    return cadastrar(trazer_janela(), final, contato)
+    trazer_janela()
+    return cadastrar(final, contato)
 
 
-def cadastrar(window, final, contato):
+def cadastrar(final, contato):
     nome, numero = contato["nome"], contato["telefone"]
-    tela = arvore(window)
+    tela = arvore()
     if formulario_aberto(tela):
-        chamar_orca("click", "--element-index", str(botao(tela, ("Cancelar", "Cancel"))), window=window)
+        chamar_orca("click", "--element-index", str(botao(tela, ("Cancelar", "Cancel"))))
         sleep(0.5)
-        tela = arvore(window)
+        tela = arvore()
     validar_tela(tela, final)
     if telefone_visivel(tela, numero):
         return Resultado("já aparece na lista")
-    chamar_orca("click", "--element-index", str(botao(tela, NOVO_CONTATO)), window=window)
-    tela = arvore(window)
+    chamar_orca("click", "--element-index", str(botao(tela, NOVO_CONTATO)))
+    tela = arvore()
     if not any(titulo in tela for titulo in ("Adicionar um contato", "Add a contact")):
         raise RuntimeError("O formulário de contato não apareceu.")
-    preencher(window, TELEFONE, 0, numero)
-    preencher(window, NOME, 1, nome)
-    tela = arvore(window)
+    preencher(TELEFONE, 0, numero)
+    preencher(NOME, 1, nome)
+    tela = arvore()
     if numero not in campo(tela, TELEFONE, 0)[1] or nome not in campo(tela, NOME, 1)[1]:
         raise RuntimeError("Os dados do formulário não foram confirmados.")
     antes = textos_da_tela(tela)
-    chamar_orca("click", "--element-index", str(botao(tela, SALVAR)), window=window)
+    chamar_orca("click", "--element-index", str(botao(tela, SALVAR)))
 
     # Avisos do OpenBot (ex.: número sem WhatsApp) somem em poucos segundos:
     # guarda todo texto novo que aparecer enquanto espera o contato entrar.
     avisos = []
     limite = monotonic() + 15
     while monotonic() < limite:
-        tela = arvore(window)
+        tela = arvore()
         for texto in textos_da_tela(tela) - antes:
             if texto not in avisos and nome not in texto and not telefone_visivel(texto, numero):
                 avisos.append(texto)
@@ -185,7 +192,7 @@ def cadastrar(window, final, contato):
         sleep(0.5)
 
     if formulario_aberto(tela):
-        chamar_orca("click", "--element-index", str(botao(tela, ("Cancelar", "Cancel"))), window=window)
+        chamar_orca("click", "--element-index", str(botao(tela, ("Cancelar", "Cancel"))))
     motivo = " / ".join(avisos[:3]) or "o OpenBot não mostrou motivo"
     return Resultado(f"não entrou na lista ({motivo})", recusado=True)
 
